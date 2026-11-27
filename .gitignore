@@ -1,0 +1,16 @@
+.history
+.DS_Store
+*.pyc
+/manuscript_figures
+/iNEXT_results
+/tcr_data
+kmer_enrichment
+TCRprediction/results
+*/saved_models/*
+TCRprediction/data/
+
+# caches of 04_TOST.ipynb are recomputed; only the matched OLGA set is shipped
+/results/*
+!/results/TOST
+/results/TOST/*
+!/results/TOST/olga_matched_frame.*

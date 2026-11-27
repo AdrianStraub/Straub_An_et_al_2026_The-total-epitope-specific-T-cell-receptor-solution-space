@@ -1,0 +1,8 @@
+{
+ "key": "b7f0446d",
+ "seed": 0,
+ "max_pool": 5000,
+ "oversample": 3,
+ "model": "olga_mouse_T_beta_fixed",
+ "olga_version": "1.3.0"
+}

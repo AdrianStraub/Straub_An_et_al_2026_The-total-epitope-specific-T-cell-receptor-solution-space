@@ -665,6 +665,146 @@ def aggregate_metrics_to_vj(
     return pd.DataFrame(rows)
 
 
+def flexibility_vs(
+    df_epi: pd.DataFrame,
+    df_bg: pd.DataFrame,
+    df_ann: pd.DataFrame,
+    equal_n: bool,
+    subsample_n: int | None = None,
+    trim_start: int = 2,
+    trim_end: int = 3,
+    n_subsamples: int = 25,
+    cache: str | Path | None = None,
+    entropy_method: Literal["mle", "miller_madow"] = "miller_madow",
+) -> pd.DataFrame:
+    """Per V-J flexibility ratio (epitope / background positional entropy); cached as csv if ``cache`` is given.
+
+    equal_n: subsample the background (and, with ``subsample_n``, the epitope
+    too) to equal numbers of sequences per V-J x length stratum.
+    entropy_method: "miller_madow" (manuscript) or "mle" (plain Shannon entropy). Use a different
+    ``cache`` file per method: the cache does not record which one it holds.
+    """
+    if cache is not None and Path(cache).exists():
+        return pd.read_csv(cache, float_precision="round_trip")      # the default parser can change the last bits of a float
+
+    cfg = CDR3FlexConfig(
+        epi_cdr3_col="cdr3b_aa",
+        bg_cdr3_col="cdr3b_aa",
+        epi_vj_col="trb_vj",
+        bg_vj_col="trb_vj",
+        ann_vj_col="gene_recombination",
+        ann_status_col="enrichment_group",
+        epi_context_cols=("annotated_specificity",),
+        ann_context_cols=("epitope",),
+        trim_left=trim_start,
+        trim_right=trim_end,
+        min_epi_n=subsample_n or 8,
+        min_bg_n=max(20, subsample_n or 0),
+        entropy_method=entropy_method,
+        entropy_normalization="maximum",
+        equal_size_subsampling=equal_n,
+        subsample_n=subsample_n,
+        n_subsamples=n_subsamples,
+        random_state=1,
+    )
+    metrics, _ = run_cdr3_flexibility_analysis(
+        df_epi=df_epi, df_bg=df_bg, df_ann=df_ann, cfg=cfg,
+    )
+
+    if metrics.empty:      # no V-J x length stratum with enough sequences (large equal sizes)
+        vj = pd.DataFrame(columns=[
+            "annotated_specificity", "_vj", "_status",
+            "overall_flexibility_ratio", "n_epi", "n_bg", "n_lengths",
+        ])
+    else:
+        vj = aggregate_metrics_to_vj(
+            metrics,
+            context_cols=("annotated_specificity",),
+            weight_by_sequence_count=True,
+        )
+
+    if cache is not None:
+        vj.to_csv(cache, index=False)
+    return vj
+
+
+def _mean_positional_entropy(seqs, method) -> float:
+    """Mean positional entropy normalized by ln 20 of equal-length sequences (fast form of
+    paired_positional_entropy_profile with "maximum" normalization)."""
+    columns = np.array([list(s) for s in seqs]).T
+    cap = np.log(20.0)
+    return float(np.mean([min(_entropy_from_counts(np.unique(c, return_counts=True)[1], len(c), method), cap) for c in columns]) / cap)
+
+
+def flexibility_equal_n_length_matched(
+    groups: pd.DataFrame,
+    df_epi_rows: pd.DataFrame,
+    bg_pools: dict[str, Sequence[str]],
+    n0: int | None,
+    trim_start: int = 2,
+    trim_end: int = 3,
+    n_draws: int = 25,
+    seed: int = 0,
+    entropy_method: Literal["mle", "miller_madow"] = "miller_madow",
+    cache: str | Path | None = None,
+    min_len_n: int = 2,
+) -> pd.DataFrame:
+    """Flexibility ratio at equal n for exactly the epitope x V-J ``groups`` of the other equal-n panels.
+
+    Each draw takes n0 rows of the epitope group (as ``equal_n_table``) and, for every trimmed CDR3 length
+    in that draw, as many sequences of that length from ``bg_pools[trb_vj]`` (a large background, e.g. the
+    OLGA pool), so epitope and background match in V-J, length composition and size. Per length: mean
+    positional entropy (normalized by ln 20); lengths are weighted by their count. Ratio = epitope / background
+    entropy, each averaged over n_draws draws. Lengths with fewer than ``min_len_n`` sequences in the draw (default 2:
+    a single sequence has entropy 0 in both) or with too few background sequences are left out of that draw.
+    groups: columns epitope, trb_vj, enrichment_group (e.g. the ``equal_n_table`` result).
+    n0=None: all rows of each group (no subsampling; only the background is redrawn).
+    Groups with fewer than n0 rows in df_epi_rows are skipped; groups where no draw has a usable length get NaN.
+    Returns the ``panel_figure`` layout: epitope, trb_vj, enrichment_group, overall_flexibility_ratio, n_tcr,
+    plus frac_used (mean share of the drawn epitope sequences that fall in usable lengths).
+    """
+    if cache is not None and Path(cache).exists():
+        return pd.read_csv(cache, float_precision="round_trip")      # the default parser can change the last bits of a float
+    rng = np.random.default_rng(seed)
+    epi = {key: g["cdr3b_aa"].to_numpy() for key, g in df_epi_rows.groupby(["annotated_specificity", "trb_vj"])}
+
+    def by_length(seqs):
+        trimmed = pd.Series([_trim_sequence(s, trim_start, trim_end) for s in seqs if len(s) > trim_start + trim_end], dtype=object)
+        return {length: g.to_numpy() for length, g in trimmed.groupby(trimmed.str.len())}
+
+    rows = []
+    for r in groups.itertuples():
+        e_rows = epi.get((r.epitope, r.trb_vj))
+        if e_rows is None or len(e_rows) < (n0 or 1):      # group too small in this set
+            continue
+        bg = by_length(bg_pools.get(r.trb_vj, []))
+        draws, used = [], []
+        for _ in range(n_draws):
+            sums, weight = np.zeros(2), 0
+            for length, seqs in by_length(e_rows if n0 is None else rng.choice(e_rows, n0, replace=False)).items():
+                pool = bg.get(length, ())
+                if len(seqs) < min_len_n or len(pool) < len(seqs):
+                    continue
+                sums += len(seqs) * np.array([_mean_positional_entropy(seqs, entropy_method),
+                                              _mean_positional_entropy(rng.choice(pool, len(seqs), replace=False), entropy_method)])
+                weight += len(seqs)
+            used.append(weight / (n0 or len(e_rows)))
+            if weight:
+                draws.append(sums / weight)
+        e, b = np.mean(draws, axis=0) if draws else (np.nan, np.nan)
+        rows.append(dict(epitope=r.epitope, trb_vj=r.trb_vj, enrichment_group=r.enrichment_group,
+                         overall_flexibility_ratio=_safe_ratio(e, b), n_tcr=n0 or len(e_rows), frac_used=np.mean(used)))
+    out = pd.DataFrame(rows, columns=["epitope", "trb_vj", "enrichment_group", "overall_flexibility_ratio", "n_tcr", "frac_used"])
+    if cache is not None:
+        out.to_csv(cache, index=False)
+    return out
+
+
+def flex_panel(vj_summary: pd.DataFrame) -> pd.DataFrame:
+    """Flexibility ratio table in the (epitope, enrichment_group, value) layout of ``panel_figure``."""
+    return vj_summary.rename(columns={"annotated_specificity": "epitope", "_status": "enrichment_group"})
+
+
 # =====================================================================
 # Statistical comparison
 # =====================================================================
@@ -1116,9 +1256,26 @@ __all__ = [
     "aggregate_metrics_to_vj",
     "analyze_stratum",
     "compare_status_groups",
+    "flex_panel",
+    "flexibility_vs",
     "paired_positional_entropy_profile",
     "plot_flexibility_ratio_by_context",
     "prepare_inputs",
     "run_cdr3_flexibility_analysis",
     "run_cdr3b_flexibility_analysis",
 ]
+
+
+if __name__ == "__main__":
+    # self-check: the fast positional entropy matches the profile, and a background drawn from the
+    # same distribution as the epitope set gives a flexibility ratio close to 1
+    _rng = np.random.default_rng(0)
+    _seqs = ["".join(_rng.choice(list(AA20), 12)) for _ in range(600)]
+    for _m in ("mle", "miller_madow"):
+        _p = _summarize_profile(paired_positional_entropy_profile(_seqs[:30], _seqs[30:], _m, "maximum"))
+        assert np.isclose(_p["overall_entropy_epi"], _mean_positional_entropy(_seqs[:30], _m))
+    _epi = pd.DataFrame({"annotated_specificity": "X", "trb_vj": "V_J", "cdr3b_aa": ["CAS" + s[:8] + "EQYF" for s in _seqs]})
+    _r = flexibility_equal_n_length_matched(pd.DataFrame({"epitope": ["X"], "trb_vj": ["V_J"], "enrichment_group": ["E"]}),
+                                            _epi, {"V_J": ["CAS" + "".join(_rng.choice(list(AA20), 8)) + "EQYF" for _ in range(3000)]}, 20, n_draws=50, entropy_method="mle")
+    assert abs(_r.overall_flexibility_ratio.iloc[0] - 1) < 0.05, _r
+    print("ok")
